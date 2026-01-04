@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Robot Expression Display</title>
+    <link rel="stylesheet" href="css/style.css">
+    <!-- Paho MQTT Client Library -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.0.1/mqttws31.min.js"></script>
+</head>
+<body>
+    <canvas id="faceCanvas"></canvas>
+    
+    <!-- Status indicator (hidden by default, useful for debugging) -->
+    <div id="statusIndicator">
+        <span id="mqttStatus">Disconnected</span>
+    </div>
+
+    <script src="js/face-renderer.js"></script>
+    <script src="js/mqtt-client.js"></script>
+    <script src="js/app.js"></script>
+</body>
+</html>
