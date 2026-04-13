@@ -1,427 +1,214 @@
 /**
- * Face Renderer - Canvas-based robot face animation
- * Precisely replicates the visual style from reference images
- * Based on Pygame reference code translated to JavaScript Canvas
+ * face-renderer.js  (Slim Orchestrator)
+ * ======================================
+ * FaceRenderer hanya bertugas:
+ *   1. Mengelola state animasi (idle, speaking, sad, dll.)
+ *   2. Menjalankan animation loop
+ *   3. Men-dispatch panggilan ke sub-module feature:
+ *        FRTransform  → transform helpers (tx, ty, ts)
+ *        FRBlink      → BlinkController (FSM kedip)
+ *        FRCables     → drawCables, drawBlush, drawStar
+ *        FREyes       → drawEyeGradient, drawEyelid, drawPurpleEyeWithWave, dll.
+ *        FRMouths     → drawHappyMouth, drawSpeakingMouth, dll.
+ *
+ * Semua logika gambar yang spesifik ekspresi ada di file renderers/*.js.
+ *
+ * Dependencies (harus dimuat via <script> sebelum file ini):
+ *   js/renderers/fr-transform.js
+ *   js/renderers/fr-blink.js
+ *   js/renderers/fr-cables.js
+ *   js/renderers/fr-eyes.js
+ *   js/renderers/fr-mouths.js
  */
 
 class FaceRenderer {
     constructor(canvas) {
         this.canvas = canvas;
-        this.ctx = canvas.getContext('2d');
+        this.ctx    = canvas.getContext('2d');
 
-        // Animation state
-        this.state = 'idle'; // 'idle', 'speaking'
+        // ── State ──────────────────────────────────────────────────────────
+        this.state         = 'idle';
+        this.nextState     = null;
         this.speakingPhase = 0;
-        this.speakingSpeed = 4; // Oscillations per second
+        this.speakingSpeed = 4;       // Oscillasi per detik
+        this.animationTime = 0;       // Waktu kontinu untuk animasi fluid
 
-        // Blink animation
-        this.blinkProgress = 0;
-        this.blinkState = 'idle'; // 'idle', 'closing', 'opening'
-        this.lastBlinkTime = 0;
-        this.nextBlinkDelay = this.getRandomBlinkDelay();
+        // ── Pupil tracking offset (-1 to 1) ───────────────────────────────
+        this.pupilOffsetX   = 0;
+        this.pupilOffsetY   = 0;
+        this.MAX_PUPIL_SHIFT_X = 20;
+        this.MAX_PUPIL_SHIFT_Y = 22;
 
-        // Colors (matching reference exactly)
-        this.colors = {
-            background: 'rgb(205, 215, 225)',   // BG_COLOR
-            black: 'rgb(0, 0, 0)',
-            eyeColor: 'rgb(45, 40, 90)',         // EYE_COLOR
-            highlight: 'rgb(240, 245, 255)',     // HIGHLIGHT
-            mouthDark: 'rgb(40, 40, 40)',        // MOUTH_DARK
-            tongue: 'rgb(230, 130, 100)',        // TONGUE
-            eyeTop: 'rgb(80, 70, 150)',          // EYE_TOP
-            eyeBottom: 'rgb(0, 0, 0)',           // EYE_BOTTOM
-        };
+        // ── Blink controller ───────────────────────────────────────────────
+        this.blinker = new FRBlink.BlinkController();
 
-        // Setup canvas size
+        // ── Transform (dihitung ulang saat resize) ─────────────────────────
+        this.t = FRTransform.create(canvas.width, canvas.height);
+
+        // ── Setup canvas & animation loop ─────────────────────────────────
         this.resize();
         window.addEventListener('resize', () => this.resize());
-
-        // Start animation loop
         this.lastTime = performance.now();
         this.animate();
     }
 
+    // ── Resize ─────────────────────────────────────────────────────────────
     resize() {
-        this.canvas.width = window.innerWidth;
+        this.canvas.width  = window.innerWidth;
         this.canvas.height = window.innerHeight;
-
-        // Calculate scale based on reference 800x600
-        const scaleX = this.canvas.width / 800;
-        const scaleY = this.canvas.height / 600;
-        this.scale = Math.min(scaleX, scaleY);
-
-        // Center offset
-        this.offsetX = (this.canvas.width - 800 * this.scale) / 2;
-        this.offsetY = (this.canvas.height - 600 * this.scale) / 2;
+        this.t = FRTransform.create(this.canvas.width, this.canvas.height);
     }
 
-    getRandomBlinkDelay() {
-        return 2000 + Math.random() * 4000;
-    }
-
+    // ── Animation Loop ─────────────────────────────────────────────────────
     animate(currentTime = performance.now()) {
-        const deltaTime = (currentTime - this.lastTime) / 1000;
+        const dt = (currentTime - this.lastTime) / 1000;
         this.lastTime = currentTime;
 
-        // Update animations
-        this.updateBlink(currentTime);
-        this.updateSpeaking(deltaTime);
+        // Update blink FSM
+        this.blinker.update(currentTime, this.nextState);
 
-        // Clear and draw
-        this.clear();
-        this.drawFace();
-
-        requestAnimationFrame((time) => this.animate(time));
-    }
-
-    updateBlink(currentTime) {
-        const blinkSpeed = 0.08;
-
-        if (this.blinkState === 'idle') {
-            if (currentTime - this.lastBlinkTime > this.nextBlinkDelay) {
-                this.blinkState = 'closing';
-                this.blinkProgress = 0;
-            }
-        } else if (this.blinkState === 'closing') {
-            this.blinkProgress += blinkSpeed;
-            if (this.blinkProgress >= 1.0) {
-                this.blinkProgress = 1.0;
-                this.blinkState = 'opening';
-            }
-        } else if (this.blinkState === 'opening') {
-            this.blinkProgress -= blinkSpeed;
-            if (this.blinkProgress <= 0) {
-                this.blinkProgress = 0;
-                this.blinkState = 'idle';
-                this.lastBlinkTime = currentTime;
-                this.nextBlinkDelay = this.getRandomBlinkDelay();
-            }
+        // Swap state ketika mata tertutup penuh
+        if (this.blinker.progress >= 1.0 && this.nextState && this.nextState !== this.state) {
+            this.state     = this.nextState;
+            this.nextState = null;
         }
-    }
 
-    updateSpeaking(deltaTime) {
+        // Update speaking phase
         if (this.state === 'speaking') {
-            this.speakingPhase += deltaTime * this.speakingSpeed * Math.PI * 2;
+            this.speakingPhase += dt * this.speakingSpeed * Math.PI * 2;
         }
+
+        this.animationTime += dt;
+
+        this._clear();
+        this._drawFace();
+
+        requestAnimationFrame((t) => this.animate(t));
     }
 
-    clear() {
-        this.ctx.fillStyle = this.colors.background;
+    // ── Clear canvas ───────────────────────────────────────────────────────
+    _clear() {
+        this.ctx.fillStyle = 'rgb(205, 215, 225)';
         this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
     }
 
-    // Transform coordinates from 800x600 reference to actual canvas
-    tx(x) { return this.offsetX + x * this.scale; }
-    ty(y) { return this.offsetY + y * this.scale; }
-    ts(size) { return size * this.scale; }
+    // ── Draw Face (dispatcher) ─────────────────────────────────────────────
+    _drawFace() {
+        const t       = this.t;
+        const ctx     = this.ctx;
+        const centerX = 400;   // Reference center
 
-    drawFace() {
-        const ctx = this.ctx;
-        const centerX = 400; // Reference center
-        const eyeY = 220;
-        const eyeWidth = 110;
-        const eyeHeight = 150;
-        const distFromCenter = 140;
+        // Eye rectangles (reference coordinates, 800×600 space)
+        const eyeY    = 220;
+        const eyeW    = 110;
+        const eyeH    = 150;
+        const dist    = 140;
 
-        // Eye rectangles (reference coordinates)
         const leftEye = {
-            x: centerX - distFromCenter - eyeWidth,
-            y: eyeY,
-            width: eyeWidth,
-            height: eyeHeight,
-            centerX: centerX - distFromCenter - eyeWidth / 2,
-            centerY: eyeY + eyeHeight / 2
+            x: centerX - dist - eyeW, y: eyeY, width: eyeW, height: eyeH,
+            centerX: centerX - dist - eyeW / 2,
+            centerY: eyeY + eyeH / 2,
         };
-
         const rightEye = {
-            x: centerX + distFromCenter,
-            y: eyeY,
-            width: eyeWidth,
-            height: eyeHeight,
-            centerX: centerX + distFromCenter + eyeWidth / 2,
-            centerY: eyeY + eyeHeight / 2
+            x: centerX + dist, y: eyeY, width: eyeW, height: eyeH,
+            centerX: centerX + dist + eyeW / 2,
+            centerY: eyeY + eyeH / 2,
         };
 
-        // Draw cables/wires
-        this.drawCables(leftEye, rightEye, centerX);
+        const pox = this.pupilOffsetX;
+        const poy = this.pupilOffsetY;
+        const msx = this.MAX_PUPIL_SHIFT_X;
+        const msy = this.MAX_PUPIL_SHIFT_Y;
 
-        // Draw eyes
-        this.drawEyeGradient(leftEye);
-        this.drawEyeGradient(rightEye);
+        // 1. Kabel robot
+        FRCables.drawCables(ctx, t, leftEye, rightEye, centerX);
 
-        // Draw eyelids for blink
-        this.drawEyelid(leftEye);
-        this.drawEyelid(rightEye);
+        // 2. Blush (hanya untuk shy / happier)
+        if (this.state === 'shy' || this.state === 'happier') {
+            FRCables.drawBlush(ctx, t, leftEye);
+            FRCables.drawBlush(ctx, t, rightEye);
+        }
 
-        // Draw mouth based on state
-        if (this.state === 'speaking') {
-            this.drawSpeakingMouth(centerX);
+        // 3. Mata (crying menggunakan wave eye + tear stream)
+        if (this.state === 'cry') {
+            FREyes.drawCartoonStream(ctx, t, leftEye.centerX,  leftEye.y  + leftEye.height  + 20, this.animationTime);
+            FREyes.drawCartoonStream(ctx, t, rightEye.centerX, rightEye.y + rightEye.height + 20, this.animationTime);
+            FREyes.drawPurpleEyeWithWave(ctx, t, leftEye,  this.animationTime,     pox, poy, msx, msy);
+            FREyes.drawPurpleEyeWithWave(ctx, t, rightEye, this.animationTime + 2, pox, poy, msx, msy);
+        } else if (this.state === 'shy' || this.state === 'happier') {
+            FREyes.drawEyeGradientSparkles(ctx, t, leftEye,  pox, poy, msx, msy);
+            FREyes.drawEyeGradientSparkles(ctx, t, rightEye, pox, poy, msx, msy);
         } else {
-            this.drawHappyMouth(centerX);
+            FREyes.drawEyeGradient(ctx, t, leftEye,  pox, poy, msx, msy);
+            FREyes.drawEyeGradient(ctx, t, rightEye, pox, poy, msx, msy);
+        }
+
+        // 4. Kelopak mata (blink)
+        FREyes.drawEyelid(ctx, t, leftEye,  this.blinker.progress);
+        FREyes.drawEyelid(ctx, t, rightEye, this.blinker.progress);
+
+        // 5. Mulut (dispatch berdasarkan state)
+        switch (this.state) {
+            case 'speaking':
+                FRMouths.drawSpeakingMouth(ctx, t, centerX, this.speakingPhase);
+                break;
+            case 'sad':
+                FRMouths.drawSadMouth(ctx, t, centerX);
+                break;
+            case 'shock':
+                FRMouths.drawShockMouth(ctx, t, centerX, this.blinker.progress);
+                break;
+            case 'cry':
+                FRMouths.drawCryMouth(ctx, t, centerX);
+                break;
+            case 'shy':
+                FRMouths.drawShyMouth(ctx, t, centerX);
+                break;
+            case 'happier':
+            case 'idle':
+            default:
+                FRMouths.drawHappyMouth(ctx, t, centerX);
+                break;
         }
     }
 
-    drawCables(leftEye, rightEye, centerX) {
-        const ctx = this.ctx;
-        const elbowY = leftEye.y - 50;
+    // ── Public API ──────────────────────────────────────────────────────────
 
-        ctx.strokeStyle = this.colors.black;
-        ctx.lineWidth = this.ts(4);
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-
-        // Left cable (from top-left corner)
-        ctx.beginPath();
-        ctx.moveTo(this.tx(-20), this.ty(60));
-        ctx.lineTo(this.tx(leftEye.centerX), this.ty(elbowY));
-        ctx.lineTo(this.tx(leftEye.centerX), this.ty(leftEye.y));
-        ctx.stroke();
-
-        // Right cable (from top-right corner)
-        ctx.beginPath();
-        ctx.moveTo(this.tx(820), this.ty(60));
-        ctx.lineTo(this.tx(rightEye.centerX), this.ty(elbowY));
-        ctx.lineTo(this.tx(rightEye.centerX), this.ty(rightEye.y));
-        ctx.stroke();
-
-        // Center V-shape cable connecting eyes
-        ctx.beginPath();
-        ctx.moveTo(this.tx(leftEye.x + leftEye.width - 10), this.ty(leftEye.centerY));
-        ctx.lineTo(this.tx(centerX), this.ty(leftEye.centerY + 40));
-        ctx.lineTo(this.tx(rightEye.x + 10), this.ty(rightEye.centerY));
-        ctx.stroke();
-    }
-
-    drawEyeGradient(eye) {
-        const ctx = this.ctx;
-
-        // Black outline
-        ctx.fillStyle = this.colors.black;
-        ctx.beginPath();
-        ctx.ellipse(
-            this.tx(eye.centerX),
-            this.ty(eye.centerY),
-            this.ts(eye.width / 2 + 4),
-            this.ts(eye.height / 2 + 4),
-            0, 0, Math.PI * 2
-        );
-        ctx.fill();
-
-        // Create gradient for eye
-        const gradient = ctx.createLinearGradient(
-            this.tx(eye.x),
-            this.ty(eye.y),
-            this.tx(eye.x),
-            this.ty(eye.y + eye.height)
-        );
-        gradient.addColorStop(0, this.colors.eyeTop);
-        gradient.addColorStop(1, this.colors.eyeBottom);
-
-        // Eye fill with gradient
-        ctx.fillStyle = gradient;
-        ctx.beginPath();
-        ctx.ellipse(
-            this.tx(eye.centerX),
-            this.ty(eye.centerY),
-            this.ts(eye.width / 2),
-            this.ts(eye.height / 2),
-            0, 0, Math.PI * 2
-        );
-        ctx.fill();
-
-        // Large highlight (crescent shape)
-        const glintX = eye.x + 35;
-        const glintY = eye.y + 40;
-
-        ctx.fillStyle = this.colors.highlight;
-        ctx.beginPath();
-        ctx.arc(this.tx(glintX), this.ty(glintY), this.ts(22), 0, Math.PI * 2);
-        ctx.fill();
-
-        // Inner shadow of highlight
-        ctx.fillStyle = this.colors.eyeTop;
-        ctx.beginPath();
-        ctx.arc(this.tx(glintX + 10), this.ty(glintY + 10), this.ts(10), 0, Math.PI * 2);
-        ctx.fill();
-
-        // Small highlight dot
-        ctx.fillStyle = this.colors.highlight;
-        ctx.beginPath();
-        ctx.arc(this.tx(glintX - 5), this.ty(glintY + 45), this.ts(6), 0, Math.PI * 2);
-        ctx.fill();
-    }
-
-    drawEyelid(eye) {
-        if (this.blinkProgress <= 0) return;
-
-        const ctx = this.ctx;
-        const lidHeight = eye.height * this.blinkProgress;
-
-        // Cover with background color
-        ctx.fillStyle = this.colors.background;
-        ctx.fillRect(
-            this.tx(eye.x - 5),
-            this.ty(eye.y - 5),
-            this.ts(eye.width + 10),
-            this.ts(lidHeight + 5)
-        );
-
-        // Eyelid line
-        const lineY = eye.y + lidHeight;
-        ctx.strokeStyle = this.colors.black;
-        ctx.lineWidth = this.ts(6);
-        ctx.beginPath();
-        ctx.moveTo(this.tx(eye.x - 5), this.ty(Math.min(lineY, eye.y + eye.height)));
-        ctx.lineTo(this.tx(eye.x + eye.width + 5), this.ty(Math.min(lineY, eye.y + eye.height)));
-        ctx.stroke();
-    }
-
-    drawHappyMouth(centerX) {
-        const ctx = this.ctx;
-
-        // Mouth configuration
-        const mouthW = 220;
-        const mouthTopY = 420;
-        const curveTopSag = 20;
-        const curveBottomDepth = 100;
-        const steps = 60;
-
-        // Generate mouth points
-        const mouthPoints = [];
-
-        // Top curve
-        for (let i = 0; i <= steps; i++) {
-            const t = i / steps;
-            const px = (centerX - mouthW / 2) + (t * mouthW);
-            const py = mouthTopY + (curveTopSag * 4 * t * (1 - t));
-            mouthPoints.push({ x: px, y: py });
-        }
-
-        // Bottom curve (ellipse formula for rounder shape)
-        const bottomPoints = [];
-        const a = mouthW / 2;
-        const b = curveBottomDepth;
-
-        for (let i = 0; i <= steps; i++) {
-            const t = i / steps;
-            const px = (centerX - mouthW / 2) + (t * mouthW);
-            const dx = px - centerX;
-            const insideSqrt = Math.max(0, 1 - Math.pow(dx / a, 2));
-            const offsetY = b * Math.sqrt(insideSqrt);
-            const py = mouthTopY + offsetY;
-            bottomPoints.push({ x: px, y: py });
-        }
-
-        bottomPoints.reverse();
-        mouthPoints.push(...bottomPoints);
-
-        // Draw mouth fill
-        ctx.fillStyle = this.colors.mouthDark;
-        ctx.beginPath();
-        ctx.moveTo(this.tx(mouthPoints[0].x), this.ty(mouthPoints[0].y));
-        for (let i = 1; i < mouthPoints.length; i++) {
-            ctx.lineTo(this.tx(mouthPoints[i].x), this.ty(mouthPoints[i].y));
-        }
-        ctx.closePath();
-        ctx.fill();
-
-        // Draw tongue (ellipse inside mouth) - smaller to stay inside
-        ctx.fillStyle = this.colors.tongue;
-        const tongueX = centerX;
-        const tongueY = mouthTopY + 60;  // Moved up slightly
-        const tongueW = (mouthW - 80) / 2;  // Smaller width
-        const tongueH = 40;  // Smaller height
-
-        ctx.beginPath();
-        ctx.ellipse(
-            this.tx(tongueX),
-            this.ty(tongueY),
-            this.ts(tongueW),
-            this.ts(tongueH),
-            0, 0, Math.PI * 2
-        );
-        ctx.fill();
-
-        // Draw mouth outline
-        ctx.strokeStyle = this.colors.black;
-        ctx.lineWidth = this.ts(8);
-        ctx.beginPath();
-        ctx.moveTo(this.tx(mouthPoints[0].x), this.ty(mouthPoints[0].y));
-        for (let i = 1; i < mouthPoints.length; i++) {
-            ctx.lineTo(this.tx(mouthPoints[i].x), this.ty(mouthPoints[i].y));
-        }
-        ctx.closePath();
-        ctx.stroke();
-    }
-
-    drawSpeakingMouth(centerX) {
-        const ctx = this.ctx;
-
-        // Calculate mouth openness based on speaking phase
-        const openness = 0.5 + 0.5 * Math.sin(this.speakingPhase);
-
-        // Mouth dimensions - interpolate between open and closed
-        // Position matches idle mouth (around 450-470 center)
-        const mouthTopY = 460;
-        const mouthW = 120 + openness * 30; // 120-150 (smaller)
-        const mouthH = 50 + openness * 60;   // 50-110 (smaller)
-
-        // Draw mouth (oval shape)
-        // Black outline
-        ctx.fillStyle = this.colors.black;
-        ctx.beginPath();
-        ctx.ellipse(
-            this.tx(centerX),
-            this.ty(mouthTopY),
-            this.ts(mouthW / 2 + 4),
-            this.ts(mouthH / 2 + 4),
-            0, 0, Math.PI * 2
-        );
-        ctx.fill();
-
-        // Dark mouth fill
-        ctx.fillStyle = this.colors.mouthDark;
-        ctx.beginPath();
-        ctx.ellipse(
-            this.tx(centerX),
-            this.ty(mouthTopY),
-            this.ts(mouthW / 2),
-            this.ts(mouthH / 2),
-            0, 0, Math.PI * 2
-        );
-        ctx.fill();
-
-        // Tongue (bottom half of mouth)
-        ctx.fillStyle = this.colors.tongue;
-        ctx.beginPath();
-        ctx.ellipse(
-            this.tx(centerX),
-            this.ty(mouthTopY + mouthH * 0.15),
-            this.ts(mouthW * 0.4),
-            this.ts(mouthH * 0.35),
-            0, 0, Math.PI  // Only bottom half
-        );
-        ctx.fill();
-    }
-
-    // Public methods
+    /** Mulai animasi bicara dengan transisi blink. */
     startSpeaking() {
-        this.state = 'speaking';
+        if (this.state !== 'speaking') this.blinker.forceBlink();
+        this.nextState     = 'speaking';
         this.speakingPhase = 0;
-        console.log('Started speaking animation');
+        console.log('[FaceRenderer] startSpeaking');
     }
 
+    /** Stop bicara → kembali ke idle. */
     stopSpeaking() {
-        this.state = 'idle';
-        console.log('Stopped speaking, returning to idle');
+        if (this.state === 'speaking') this.setState('idle');
+        console.log('[FaceRenderer] stopSpeaking');
     }
 
+    /**
+     * Set ekspresi baru. Transisi dilakukan lewat kedip agar halus.
+     * @param {string} state - 'idle' | 'speaking' | 'sad' | 'shock' | 'cry' | 'shy' | 'happier'
+     */
     setState(state) {
-        if (state === 'speaking') {
-            this.startSpeaking();
-        } else {
-            this.stopSpeaking();
+        if (state === 'speaking') { this.startSpeaking(); return; }
+        if (this.state !== state) {
+            this.blinker.forceBlink();
+            this.nextState = state;
         }
+        console.log('[FaceRenderer] setState →', state);
+    }
+
+    /**
+     * Set offset pupil untuk gaze tracking.
+     * @param {number} x - -1..1 (kiri → kanan)
+     * @param {number} y - -1..1 (atas → bawah)
+     */
+    setPupilOffset(x, y) {
+        this.pupilOffsetX = Math.max(-1, Math.min(1, x));
+        this.pupilOffsetY = Math.max(-1, Math.min(1, y));
     }
 }
 
