@@ -314,6 +314,87 @@ class FaceTracker {
         return this.isRunning;
     }
 
+    /**
+     * Pause tracking and RELEASE camera so another process (Python FER) can use it.
+     * Call this when switching to Mirror or Conversation mode.
+     */
+    pause() {
+        this.isRunning = false;
+        this.paused = true;
+
+        // Stop MediaPipe Camera utility
+        if (this.camera) {
+            this.camera.stop();
+        }
+
+        // Release getUserMedia tracks (frees /dev/video0)
+        if (this.video && this.video.srcObject) {
+            this.video.srcObject.getTracks().forEach(t => t.stop());
+            this.video.srcObject = null;
+        }
+
+        // Clear debug preview
+        if (this.debugVideo && this.debugVideo.srcObject) {
+            this.debugVideo.srcObject.getTracks().forEach(t => t.stop());
+            this.debugVideo.srcObject = null;
+        }
+
+        this.gazeX = 0; this.gazeY = 0;
+        this.smoothGazeX = 0; this.smoothGazeY = 0;
+        this._setStatus('init', 'Kamera di-release (mode FER)');
+        console.log('[FaceTracker] Paused — camera released for Python FER');
+    }
+
+    /**
+     * Resume tracking and RE-ACQUIRE camera from system.
+     * Call this when switching back to Default mode.
+     */
+    async resume() {
+        if (!this.paused) return;
+        this.paused = false;
+        console.log('[FaceTracker] Resuming — re-acquiring camera...');
+        this._setStatus('init', 'Mengambil kamera kembali...');
+
+        // Re-initialize the full pipeline
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+                audio: false
+            });
+
+            this.video.srcObject = stream;
+            await new Promise(resolve => {
+                this.video.onloadedmetadata = () => { this.video.play(); resolve(); };
+            });
+
+            if (this.debugVideo) {
+                this.debugVideo.srcObject = stream;
+                this.debugVideo.play().catch(() => { });
+            }
+
+            // Restart MediaPipe Camera utility
+            if (this.faceDetection) {
+                this.camera = new Camera(this.video, {
+                    onFrame: async () => {
+                        if (this.isRunning && this.faceDetection) {
+                            await this.faceDetection.send({ image: this.video });
+                        }
+                    },
+                    width: 640,
+                    height: 480
+                });
+                await this.camera.start();
+            }
+
+            this.isRunning = true;
+            this._setStatus('searching', 'Kamera aktif – mencari wajah...');
+            console.log('[FaceTracker] Resumed — camera acquired');
+        } catch (err) {
+            console.warn('[FaceTracker] Resume failed, activating mouse fallback:', err);
+            this._activateMouseFallback();
+        }
+    }
+
     destroy() {
         this.stop();
         if (this.camera) { this.camera.stop(); this.camera = null; }

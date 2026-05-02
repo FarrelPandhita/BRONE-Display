@@ -348,3 +348,53 @@ body {
         opacity: 0.5;
     }
 }
+
+/* ==========================================
+   MODE INDICATOR BADGE (pojok kanan bawah)
+   ========================================== */
+.mode-badge {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    padding: 8px 18px;
+    border-radius: 24px;
+    font-size: 14px;
+    font-weight: 600;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    letter-spacing: 0.5px;
+    z-index: 1000;
+    transition: all 0.35s ease;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+}
+
+.mode-default {
+    background: rgba(0, 0, 0, 0.45);
+    color: #94a3b8;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.mode-mirror {
+    background: rgba(56, 189, 248, 0.15);
+    color: #7dd3fc;
+    border: 1px solid rgba(125, 211, 252, 0.35);
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.25);
+    animation: modeGlow 2s ease-in-out infinite;
+}
+
+.mode-conversation {
+    background: rgba(251, 191, 36, 0.15);
+    color: #fbbf24;
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    box-shadow: 0 0 18px rgba(251, 191, 36, 0.25);
+    animation: modeGlow 2s ease-in-out infinite;
+}
+
+@keyframes modeGlow {
+    0%, 100% {
+        opacity: 1;
+    }
+    50% {
+        opacity: 0.75;
+    }
+}

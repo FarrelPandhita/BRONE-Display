@@ -3,22 +3,27 @@
  * Handles expression state management, face tracking (MediaPipe), and
  * robot head pan control via MQTT for hardware integration.
  *
+ * === Operating Modes ===
+ * - DEFAULT (Shift+D) : Idle face + MediaPipe gaze tracking + head pan + manual expressions
+ * - MIRROR  (M)       : Robot mirrors user emotion detected by FER-BRONE (Python ML)
+ * - CONVERSATION (C)  : TTS speech animation + FER emotion between utterances
+ *
  * === Head Pan Control Logic ===
  * When pupil offset exceeds PUPIL_EDGE_THRESHOLD AND stays there for
  * EDGE_HOLD_REQUIRED ms (hysteresis), a head pan command is sent to the
  * robot controller via MQTT topic `robot/head_control`.
- * After panning, the virtual head angle is updated so that the pupil
- * appears to return toward center, mimicking natural human gaze behavior.
  *
  * === Anti-Shake Design ===
  * - Hysteresis hold  : gaze must stay beyond threshold for ≥ EDGE_HOLD_REQUIRED ms
  * - Rate limiting    : at least HEAD_COMMAND_INTERVAL ms between commands
- * - Both conditions must be met before a head pan command fires.
  *
  * === MQTT Topics ===
- * Subscribe : robot/expression      → incoming expression commands
+ * Subscribe : robot/expression      → incoming expression commands (TTS, manual)
+ * Subscribe : robot/fer_emotion     → FER emotion data (Mirror/Conversation modes)
+ * Subscribe : robot/fer_gaze        → FER gaze estimation (Mirror/Conversation modes)
  * Publish   : robot/head_control    → outgoing head servo commands
  * Publish   : robot/tracking_state  → full tracking telemetry (debug)
+ * Publish   : robot/mode            → broadcast current mode to Python subsystems
  */
 
 class ExpressionApp {
@@ -35,6 +40,16 @@ class ExpressionApp {
         this.faceTracker = null;
         this.trackingEnabled = true;
 
+        // === Mode System ===
+        // 'default' = MediaPipe gaze + manual expressions
+        // 'mirror'  = FER emotion mirroring
+        // 'conversation' = TTS speech + FER emotion between utterances
+        this.currentMode = 'default';
+        this.FER_EMOTION_TOPIC = 'robot/fer_emotion';
+        this.FER_GAZE_TOPIC = 'robot/fer_gaze';
+        this.MODE_TOPIC = 'robot/mode';
+        this.FER_CONFIDENCE_THRESHOLD = 0.50;
+
         // === Head Pan Control ===
         this.headAngle = 0;                 // current virtual pan (degrees)
         this.HEAD_MAX_ANGLE = 45;
@@ -45,21 +60,21 @@ class ExpressionApp {
         this.PUPIL_EDGE_THRESHOLD = 0.65;
 
         // ── Anti-shake: hysteresis hold ──
-        // Gaze must stay beyond threshold for this long before a command fires
         this.EDGE_HOLD_REQUIRED = 400;    // ms
-        this.edgeHoldStart = null;   // timestamp when edge hold began
+        this.edgeHoldStart = null;
 
-        // Rate limiting — minimum gap between head commands
+        // Rate limiting
         this.lastHeadCommandTime = 0;
-        this.HEAD_COMMAND_INTERVAL = 600;   // ms (generous gap for smooth motion)
+        this.HEAD_COMMAND_INTERVAL = 600;   // ms
 
         // MQTT topics
         this.HEAD_CONTROL_TOPIC = 'robot/head_control';
         this.TRACKING_STATE_TOPIC = 'robot/tracking_state';
+        this.MODE_TOPIC = 'robot/mode';       // remote control from CLI/SSH
 
         // Telemetry publish rate
         this.lastTelemetryTime = 0;
-        this.TELEMETRY_INTERVAL = 150;      // ms (~6.7 Hz, no need faster)
+        this.TELEMETRY_INTERVAL = 150;      // ms (~6.7 Hz)
 
         // Get MQTT configuration from URL params or use defaults
         const urlParams = new URLSearchParams(window.location.search);
@@ -81,20 +96,51 @@ class ExpressionApp {
     // Event handlers
     // ──────────────────────────────────────────────────────────────
     setupEventHandlers() {
-        this.mqttClient.on('onMessage', (msg) => this.handleExpressionMessage(msg.data));
-        this.mqttClient.on('onConnect', () => console.log('MQTT connected'));
+        // MQTT message routing — dispatch by topic
+        this.mqttClient.on('onMessage', (msg) => {
+            if (msg.topic === this.MODE_TOPIC) {
+                // Remote mode control: from CLI / SSH / main-entry.py
+                const mode = msg.data && msg.data.mode;
+                if (mode) this.setMode(mode);
+            } else if (msg.topic === this.FER_EMOTION_TOPIC) {
+                this.handleFEREmotionMessage(msg.data);
+            } else if (msg.topic === this.FER_GAZE_TOPIC) {
+                this.handleFERGazeMessage(msg.data);
+            } else {
+                // Default: robot/expression (speech commands, TTS)
+                this.handleExpressionMessage(msg.data);
+            }
+        });
+        this.mqttClient.on('onConnect', () => {
+            console.log('MQTT connected');
+            // Subscribe to remote mode control topic
+            this.mqttClient.subscribeExtra(this.MODE_TOPIC);
+        });
         this.mqttClient.on('onDisconnect', () => console.log('MQTT disconnected'));
         this.mqttClient.on('onError', (err) => console.error('MQTT Error:', err));
 
         document.addEventListener('keydown', (e) => {
-            if (e.key === 's') this.handleExpressionMessage({ expression: 'speaking', duration: 3 });
-            else if (e.key === 'i' || e.key === '0') this.handleExpressionMessage({ expression: 'idle', duration: 0 });
-            else if (e.key === '1') this.handleExpressionMessage({ expression: 'sad', duration: 0 });
-            else if (e.key === '2') this.handleExpressionMessage({ expression: 'shock', duration: 0 });
-            else if (e.key === '3') this.handleExpressionMessage({ expression: 'cry', duration: 0 });
-            else if (e.key === '4') this.handleExpressionMessage({ expression: 'shy', duration: 0 });
-            else if (e.key === '5') this.handleExpressionMessage({ expression: 'happier', duration: 0 });
-            else if (e.key === 'd') {
+            // ── Key 0: Return to Default mode from ANY mode ──
+            if (e.key === '0') { this.setMode('default'); return; }
+
+            // ── Expression shortcuts (only in default mode) ──
+            if (this.currentMode === 'default') {
+                if (e.key === 's') { this.handleExpressionMessage({ expression: 'speaking', duration: 3 }); return; }
+                if (e.key === 'i') { this.handleExpressionMessage({ expression: 'idle', duration: 0 }); return; }
+                if (e.key === '1') { this.handleExpressionMessage({ expression: 'sad', duration: 0 }); return; }
+                if (e.key === '2') { this.handleExpressionMessage({ expression: 'shock', duration: 0 }); return; }
+                if (e.key === '3') { this.handleExpressionMessage({ expression: 'cry', duration: 0 }); return; }
+                if (e.key === '4') { this.handleExpressionMessage({ expression: 'shy', duration: 0 }); return; }
+                if (e.key === '5') { this.handleExpressionMessage({ expression: 'happier', duration: 0 }); return; }
+            }
+
+            // ── Mode switching ──
+            if (e.key === 'm' || e.key === 'M') { this.setMode('mirror'); return; }
+            if (e.key === 'c' || e.key === 'C') { this.setMode('conversation'); return; }
+            if (e.key === 'D') { this.setMode('default'); return; }  // Shift+D
+
+            // ── System controls (work in all modes) ──
+            if (e.key === 'd') {
                 const panel = document.getElementById('debugPanel');
                 if (panel) panel.classList.toggle('hidden');
             }
@@ -106,19 +152,137 @@ class ExpressionApp {
     }
 
     // ──────────────────────────────────────────────────────────────
-    // Expression handling
+    // Mode System
+    // ──────────────────────────────────────────────────────────────
+    setMode(mode) {
+        if (this.currentMode === mode) return;
+        const prevMode = this.currentMode;
+        this.currentMode = mode;
+
+        // Broadcast mode to Python subsystems (FER publisher, TTS, etc.)
+        this.mqttClient.publish(this.MODE_TOPIC, { mode, timestamp_ms: Date.now() });
+
+        if (mode === 'default') {
+            // ── SWITCHING TO DEFAULT ──
+            // Browser takes camera back, unsubscribe FER topics
+            this._unsubscribeFERTopics();
+            this.stopSpeaking();
+            this.faceRenderer.setState('idle');
+
+            // Resume MediaPipe face tracking
+            if (this.faceTracker && this.faceTracker.paused) {
+                this.faceTracker.resume();
+            }
+            this.trackingEnabled = true;
+
+        } else {
+            // ── SWITCHING TO MIRROR or CONVERSATION ──
+            // Python takes camera, subscribe FER topics
+            if (this.faceTracker && !this.faceTracker.usingMouseFallback) {
+                this.faceTracker.pause();  // release camera for Python
+            }
+            this.trackingEnabled = false;
+            this._subscribeFERTopics();
+
+            if (mode === 'mirror') {
+                this.stopSpeaking();
+                console.log('[Mode] MIRROR — robot akan meniru ekspresi user');
+            } else if (mode === 'conversation') {
+                console.log('[Mode] CONVERSATION — TTS speech + FER emosi di sela bicara');
+            }
+        }
+
+        this._updateModeIndicator();
+        console.log(`[Mode] ${prevMode} → ${mode}`);
+    }
+
+    _subscribeFERTopics() {
+        this.mqttClient.subscribeExtra(this.FER_EMOTION_TOPIC);
+        this.mqttClient.subscribeExtra(this.FER_GAZE_TOPIC);
+    }
+
+    _unsubscribeFERTopics() {
+        this.mqttClient.unsubscribe(this.FER_EMOTION_TOPIC);
+        this.mqttClient.unsubscribe(this.FER_GAZE_TOPIC);
+    }
+
+    _updateModeIndicator() {
+        const el = document.getElementById('modeIndicator');
+        if (!el) return;
+
+        const labels = {
+            'default':      '🎭 Default',
+            'mirror':       '🪞 Mirror',
+            'conversation': '💬 Conversation'
+        };
+        el.textContent = labels[this.currentMode] || '';
+        el.className = 'mode-badge mode-' + this.currentMode;
+    }
+
+    // ──────────────────────────────────────────────────────────────
+    // FER Message Handlers (Mirror / Conversation modes)
+    // ──────────────────────────────────────────────────────────────
+
+    /**
+     * Handle emotion data from FER-BRONE publisher.
+     * Payload: { emotion, expression, confidence, timestamp }
+     */
+    handleFEREmotionMessage(data) {
+        // Only process in mirror or conversation mode
+        if (this.currentMode !== 'mirror' && this.currentMode !== 'conversation') return;
+
+        // Fallback mapping: if publisher doesn't include 'expression', derive from 'emotion'
+        const EMOTION_MAP = {
+            'Happy': 'happier', 'Neutral': 'idle', 'Sad': 'sad',
+            'Shocked': 'shock', 'Upset': 'cry'
+        };
+        const expression = data.expression || EMOTION_MAP[data.emotion] || 'idle';
+        const confidence = data.confidence || 0;
+
+        // Filter low confidence predictions
+        if (confidence < this.FER_CONFIDENCE_THRESHOLD) return;
+
+        // In conversation mode, speaking animation takes priority over FER
+        if (this.currentMode === 'conversation' && this.faceRenderer.state === 'speaking') return;
+
+        this.faceRenderer.setState(expression);
+        console.log(`[FER] ${data.emotion} (${(confidence * 100).toFixed(0)}%) → ${expression}`);
+    }
+
+    /**
+     * Handle gaze estimation from FER-BRONE publisher.
+     * Payload: { gaze_x, gaze_y, face_detected }
+     */
+    handleFERGazeMessage(data) {
+        // Only process in mirror or conversation mode
+        if (this.currentMode !== 'mirror' && this.currentMode !== 'conversation') return;
+        if (!data.face_detected) return;
+
+        this.faceRenderer.setPupilOffset(
+            Math.max(-1, Math.min(1, data.gaze_x || 0)),
+            Math.max(-1, Math.min(1, data.gaze_y || 0))
+        );
+    }
+
+    // ──────────────────────────────────────────────────────────────
+    // Expression handling (robot/expression topic — speech, manual)
     // ──────────────────────────────────────────────────────────────
     handleExpressionMessage(data) {
         const expression = data.expression || 'idle';
         const duration = parseFloat(data.duration) || 0;
+
         if (expression === 'speaking' && duration > 0) {
+            // Speaking works in ALL modes (TTS always takes priority)
             this.startSpeaking(duration);
-        } else if (expression === 'idle' || expression === 'smile') {
-            this.stopSpeaking();
-            this.faceRenderer.setState('idle');
-        } else {
-            this.stopSpeaking();
-            this.faceRenderer.setState(expression);
+        } else if (this.currentMode === 'default') {
+            // Non-speaking expressions only in default mode
+            if (expression === 'idle' || expression === 'smile') {
+                this.stopSpeaking();
+                this.faceRenderer.setState('idle');
+            } else {
+                this.stopSpeaking();
+                this.faceRenderer.setState(expression);
+            }
         }
     }
 

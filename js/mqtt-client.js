@@ -166,6 +166,33 @@ class MQTTClient {
         }
     }
 
+    /**
+     * Subscribe to an additional topic (beyond the primary config.topic).
+     * Used by Mirror/Conversation modes to dynamically join FER topics.
+     */
+    subscribeExtra(topic) {
+        if (this.isConnected && this.client) {
+            this.client.subscribe(topic, {
+                onSuccess: () => console.log(`[MQTT] Subscribed extra: ${topic}`),
+                onFailure: (e) => console.error(`[MQTT] Subscribe extra failed: ${topic}`, e)
+            });
+        } else {
+            console.warn(`[MQTT] Cannot subscribe ${topic}: not connected`);
+        }
+    }
+
+    /**
+     * Unsubscribe from a topic.
+     */
+    unsubscribe(topic) {
+        if (this.isConnected && this.client) {
+            this.client.unsubscribe(topic, {
+                onSuccess: () => console.log(`[MQTT] Unsubscribed: ${topic}`),
+                onFailure: (e) => console.error(`[MQTT] Unsubscribe failed: ${topic}`, e)
+            });
+        }
+    }
+
     // Event handling
     on(event, callback) {
         if (this.callbacks[event]) {
